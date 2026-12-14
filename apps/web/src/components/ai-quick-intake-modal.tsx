@@ -17,6 +17,15 @@ import {
   Check,
 } from 'lucide-react';
 
+export interface DetectedSubDevice {
+  brand?: string;
+  modelName?: string;
+  boardNumber?: string;
+  serialNumber?: string;
+  symptoms: string[];
+  summary: string;
+}
+
 export interface ParsedDiagnosticData {
   device: {
     brand?: string;
@@ -48,6 +57,9 @@ export interface ParsedDiagnosticData {
   summary: string;
   confidenceScore: number;
   parserEngine: 'GEMINI_AI' | 'HYBRID_RULE_ENGINE';
+  multiDeviceDetected?: boolean;
+  multiDeviceWarning?: string;
+  detectedDevices?: DetectedSubDevice[];
 }
 
 interface AiQuickIntakeModalProps {
@@ -85,11 +97,17 @@ export function AiQuickIntakeModal({
   const [error, setError] = useState<string | null>(null);
   const [parsedResult, setParsedResult] = useState<ParsedDiagnosticData | null>(null);
   const [copied, setCopied] = useState(false);
+  const [selectedDeviceIndex, setSelectedDeviceIndex] = useState(0);
 
   // Sync initialText if provided
   useEffect(() => {
     if (initialText) setNotes(initialText);
   }, [initialText]);
+
+  // Reset selectedDeviceIndex when a new parse result arrives
+  useEffect(() => {
+    setSelectedDeviceIndex(0);
+  }, [parsedResult]);
 
   // Close on Escape
   useEffect(() => {
@@ -149,10 +167,74 @@ export function AiQuickIntakeModal({
     }
   };
 
+  const handleSelectDevice = (idx: number) => {
+    if (!parsedResult?.detectedDevices?.[idx]) return;
+    setSelectedDeviceIndex(idx);
+    const chosen = parsedResult.detectedDevices[idx]!;
+    setParsedResult({
+      ...parsedResult,
+      device: {
+        brand: chosen.brand,
+        modelName: chosen.modelName,
+        boardNumber: chosen.boardNumber || parsedResult.device.boardNumber,
+        serialNumber: chosen.serialNumber || parsedResult.device.serialNumber,
+      },
+      symptoms: chosen.symptoms.length > 0 ? chosen.symptoms : parsedResult.symptoms,
+      summary: chosen.summary || parsedResult.summary,
+    });
+  };
+
   const handleApply = () => {
     if (parsedResult && onApplyToWorkbench) {
       onApplyToWorkbench(parsedResult);
       onClose();
+    }
+  };
+
+  const handleCreateAllTickets = async () => {
+    if (!parsedResult?.detectedDevices || parsedResult.detectedDevices.length <= 1) {
+      handleApply();
+      return;
+    }
+
+    try {
+      setLoading(true);
+      for (const dev of parsedResult.detectedDevices) {
+        await fetch('/api/repairs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            modelName: dev.modelName,
+            boardNumber: dev.boardNumber,
+            serialNumber: dev.serialNumber,
+            symptoms: dev.symptoms,
+            notes: dev.summary,
+          }),
+        });
+      }
+
+      const dev1 = parsedResult.detectedDevices[0]!;
+      const device1Data: ParsedDiagnosticData = {
+        ...parsedResult,
+        device: {
+          brand: dev1.brand,
+          modelName: dev1.modelName,
+          boardNumber: dev1.boardNumber,
+          serialNumber: dev1.serialNumber,
+        },
+        symptoms: dev1.symptoms,
+        summary: dev1.summary,
+      };
+
+      if (onApplyToWorkbench) {
+        onApplyToWorkbench(device1Data);
+      }
+      onClose();
+    } catch (err) {
+      console.error('Failed to create multiple tickets:', err);
+      setError('Failed to batch-create tickets.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -297,6 +379,71 @@ export function AiQuickIntakeModal({
                 </div>
               </div>
 
+              {/* Multi-Device Warning & Interactive Selector */}
+              {parsedResult.multiDeviceDetected && parsedResult.detectedDevices && parsedResult.detectedDevices.length > 1 && (
+                <div className="p-3.5 rounded-xl bg-amber-500/10 dark:bg-amber-950/40 border border-amber-500/40 space-y-2.5">
+                  <div className="flex items-start space-x-2.5">
+                    <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+                    <div className="space-y-1 text-xs">
+                      <div className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                        <span>Multi-Device Alert:</span>
+                        <span className="font-normal text-amber-700 dark:text-amber-300">
+                          {parsedResult.detectedDevices.length} distinct devices detected in bench notes.
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-amber-800 dark:text-amber-300/90 leading-relaxed">
+                        Fixiq enforces <strong>1 Device = 1 Ticket</strong> to guarantee isolated hardware testing and distinct warranty tracking. Choose which device this ticket is for, or create both tickets:
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Interactive Device Selector Cards */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                    {parsedResult.detectedDevices.map((dev, idx) => {
+                      const isSelected = selectedDeviceIndex === idx;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => handleSelectDevice(idx)}
+                          className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer flex flex-col justify-between ${
+                            isSelected
+                              ? 'bg-amber-100 dark:bg-amber-900/50 border-amber-500 ring-2 ring-amber-500/30'
+                              : 'bg-white/80 dark:bg-slate-900/80 border-slate-200 dark:border-slate-800 hover:border-amber-400'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-200 dark:bg-amber-800 text-amber-900 dark:text-amber-100">
+                              Device {idx + 1}
+                            </span>
+                            <span
+                              className={`h-3.5 w-3.5 rounded-full border flex items-center justify-center ${
+                                isSelected ? 'border-amber-600 bg-amber-600' : 'border-slate-400'
+                              }`}
+                            >
+                              {isSelected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
+                            </span>
+                          </div>
+                          <div className="font-bold text-xs text-slate-900 dark:text-white truncate">
+                            {dev.modelName || `${dev.brand || 'Target'} Model`}
+                          </div>
+                          <div className="flex flex-wrap gap-1 mt-1.5">
+                            {dev.symptoms.map((s, sIdx) => (
+                              <span
+                                key={sIdx}
+                                className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-200/60 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 font-semibold"
+                              >
+                                {s}
+                              </span>
+                            ))}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Summary */}
               <p className="text-xs text-slate-600 dark:text-slate-300 font-medium">
                 {parsedResult.summary}
@@ -390,22 +537,40 @@ export function AiQuickIntakeModal({
         </div>
 
         {/* Footer Actions */}
-        <div className="p-4 sm:p-5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0 bg-slate-50/50 dark:bg-slate-900/50">
+        <div className="p-4 sm:p-5 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0 bg-slate-50/50 dark:bg-slate-900/50">
           <button
             onClick={onClose}
-            className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
+            className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors self-start sm:self-auto"
           >
             Cancel
           </button>
 
           {parsedResult && onApplyToWorkbench && (
-            <button
-              onClick={handleApply}
-              className="px-4 py-2 text-xs font-bold rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white shadow-md shadow-cyan-500/20 transition-all flex items-center space-x-1.5 cursor-pointer active:scale-95"
-            >
-              <span>{actionLabel}</span>
-              <ArrowRight className="h-4 w-4" />
-            </button>
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+              {parsedResult.multiDeviceDetected && parsedResult.detectedDevices && parsedResult.detectedDevices.length > 1 && (
+                <button
+                  onClick={handleCreateAllTickets}
+                  disabled={loading}
+                  className="px-3.5 py-2 text-xs font-bold rounded-xl bg-amber-600 hover:bg-amber-500 text-white shadow-xs transition-all flex items-center space-x-1.5 cursor-pointer active:scale-95"
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  <span>⚡ Create {parsedResult.detectedDevices.length} Separate Tickets</span>
+                </button>
+              )}
+
+              <button
+                onClick={handleApply}
+                disabled={loading}
+                className="px-4 py-2 text-xs font-bold rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white shadow-md shadow-cyan-500/20 transition-all flex items-center space-x-1.5 cursor-pointer active:scale-95"
+              >
+                <span>
+                  {parsedResult.multiDeviceDetected && parsedResult.detectedDevices && parsedResult.detectedDevices.length > 1
+                    ? `Apply Device ${selectedDeviceIndex + 1} (${parsedResult.detectedDevices[selectedDeviceIndex]?.modelName?.split(' ')[0] || 'Selected'})`
+                    : actionLabel}
+                </span>
+                <ArrowRight className="h-4 w-4" />
+              </button>
+            </div>
           )}
         </div>
       </div>

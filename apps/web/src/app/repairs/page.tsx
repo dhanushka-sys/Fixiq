@@ -371,6 +371,7 @@ export default function RepairsPage() {
                 }
               }
             }
+            sessionStorage.setItem('fixiq_pending_intake', JSON.stringify(data));
           } catch (err) {
             console.error('Error creating repair from AI intake:', err);
           }

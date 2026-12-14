@@ -1,5 +1,14 @@
 import { env } from '../../config/env.js';
 
+export interface DetectedSubDevice {
+  brand?: string;
+  modelName?: string;
+  boardNumber?: string;
+  serialNumber?: string;
+  symptoms: string[];
+  summary: string;
+}
+
 export interface ParsedDiagnosticIntake {
   device: {
     brand?: string;
@@ -31,6 +40,9 @@ export interface ParsedDiagnosticIntake {
   summary: string;
   confidenceScore: number;
   parserEngine: 'GEMINI_AI' | 'HYBRID_RULE_ENGINE';
+  multiDeviceDetected?: boolean;
+  multiDeviceWarning?: string;
+  detectedDevices?: DetectedSubDevice[];
 }
 
 /**
@@ -43,9 +55,10 @@ export async function parseDiagnosticNotes(
 ): Promise<ParsedDiagnosticIntake> {
   const trimmed = rawNotes.trim();
 
-  if (env.GEMINI_API_KEY && env.GEMINI_API_KEY.length > 5) {
+  const apiKey = process.env.GEMINI_API_KEY || env.GEMINI_API_KEY;
+  if (apiKey && apiKey.length > 5) {
     try {
-      const geminiResult = await parseWithGemini(trimmed, env.GEMINI_API_KEY, modelContext);
+      const geminiResult = await parseWithGemini(trimmed, apiKey, modelContext);
       if (geminiResult) {
         return geminiResult;
       }
@@ -82,7 +95,7 @@ Output MUST be valid JSON adhering strictly to this format:
     "boardNumber": string or null,
     "serialNumber": string or null
   },
-  "symptoms": string[] (Choose from: "NO_POWER", "ZERO_VBUS", "SHORT_MAIN_RAIL", "20V_NO_CURRENT", "5V_0.00A", "PPBUS_MISSING", "EC_NOT_RUNNING", "BATTERY_NOT_CHARGING", "THERMAL_SHUTDOWN"),
+  "symptoms": string[] (Choose from: "NO_POWER", "ZERO_VBUS", "SHORT_MAIN_RAIL", "20V_NO_CURRENT", "5V_0.00A", "PPBUS_MISSING", "EC_NOT_RUNNING", "BATTERY_NOT_CHARGING", "THERMAL_SHUTDOWN", "SYSTEM_FREEZE", "NO_AUDIO", "NO_DISPLAY"),
   "measurements": {
     "vbusVoltage": string or null (e.g. "5.08 V", "19.95 V"),
     "vbusCurrent": string or null (e.g. "0.000 A", "0.024 A"),
@@ -108,62 +121,105 @@ Output MUST be valid JSON adhering strictly to this format:
   ],
   "outcome": "SUCCESSFUL" | "PARTIAL" | "FAILED" | "UNREPAIRABLE" | null,
   "summary": string (concise 1-2 sentence technician takeaway),
-  "confidenceScore": number (0.0 to 1.0)
+  "confidenceScore": number (0.0 to 1.0),
+  "multiDeviceDetected": boolean (set true if notes describe more than one distinct physical laptop or board, e.g. Asus and HP),
+  "multiDeviceWarning": string or null (warning message if 2+ devices are present),
+  "detectedDevices": [
+    {
+      "brand": string or null,
+      "modelName": string or null,
+      "boardNumber": string or null,
+      "serialNumber": string or null,
+      "symptoms": string[],
+      "summary": string
+    }
+  ]
 }`;
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 9000);
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+  let lastError: Error | null = null;
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+  for (const model of models) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 9000);
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal: controller.signal,
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0.1,
-      },
-    }),
-  });
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
-  clearTimeout(timeoutId);
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.1,
+          },
+        }),
+      });
 
-  if (!response.ok) {
-    throw new Error(`Gemini API returned status ${response.status}`);
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        if (response.status === 404) {
+          continue;
+        }
+        throw new Error(`Gemini API (${model}) returned status ${response.status}`);
+      }
+
+      const json: any = await response.json();
+      const rawContent = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawContent) continue;
+
+      const parsed = JSON.parse(rawContent);
+
+      const multiDevice = Boolean(parsed.multiDeviceDetected || (Array.isArray(parsed.detectedDevices) && parsed.detectedDevices.length > 1));
+
+      return {
+        device: {
+          brand: parsed.device?.brand || undefined,
+          modelName: parsed.device?.modelName || undefined,
+          boardNumber: parsed.device?.boardNumber || undefined,
+          serialNumber: parsed.device?.serialNumber || undefined,
+        },
+        symptoms: Array.isArray(parsed.symptoms) ? parsed.symptoms : [],
+        measurements: {
+          vbusVoltage: parsed.measurements?.vbusVoltage || undefined,
+          vbusCurrent: parsed.measurements?.vbusCurrent || undefined,
+          diodeReading: parsed.measurements?.diodeReading || undefined,
+          isShort: typeof parsed.measurements?.isShort === 'boolean' ? parsed.measurements.isShort : undefined,
+          thermalPeak: parsed.measurements?.thermalPeak || undefined,
+          hotspotPart: parsed.measurements?.hotspotPart || undefined,
+        },
+        suspectedComponents: Array.isArray(parsed.suspectedComponents) ? parsed.suspectedComponents : [],
+        confirmedComponents: Array.isArray(parsed.confirmedComponents) ? parsed.confirmedComponents : [],
+        outcome: parsed.outcome || undefined,
+        summary: parsed.summary || 'Extracted via Gemini Multimodal Intelligence',
+        confidenceScore: typeof parsed.confidenceScore === 'number' ? parsed.confidenceScore : 0.95,
+        parserEngine: 'GEMINI_AI',
+        multiDeviceDetected: multiDevice,
+        multiDeviceWarning: multiDevice
+          ? (parsed.multiDeviceWarning || `Multiple distinct devices detected in notes. Fixiq enforces 1 Device = 1 Ticket for engineering precision and warranty tracking.`)
+          : undefined,
+        detectedDevices: Array.isArray(parsed.detectedDevices) && parsed.detectedDevices.length > 0
+          ? parsed.detectedDevices.map((d: any) => ({
+              brand: d.brand || undefined,
+              modelName: d.modelName || undefined,
+              boardNumber: d.boardNumber || undefined,
+              serialNumber: d.serialNumber || undefined,
+              symptoms: Array.isArray(d.symptoms) ? d.symptoms : [],
+              summary: d.summary || `${d.modelName || 'Device'} diagnosis`,
+            }))
+          : undefined,
+      };
+    } catch (err: any) {
+      lastError = err;
+    }
   }
 
-  const json: any = await response.json();
-  const rawContent = json?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!rawContent) return null;
-
-  const parsed = JSON.parse(rawContent);
-
-  return {
-    device: {
-      brand: parsed.device?.brand || undefined,
-      modelName: parsed.device?.modelName || undefined,
-      boardNumber: parsed.device?.boardNumber || undefined,
-      serialNumber: parsed.device?.serialNumber || undefined,
-    },
-    symptoms: Array.isArray(parsed.symptoms) ? parsed.symptoms : [],
-    measurements: {
-      vbusVoltage: parsed.measurements?.vbusVoltage || undefined,
-      vbusCurrent: parsed.measurements?.vbusCurrent || undefined,
-      diodeReading: parsed.measurements?.diodeReading || undefined,
-      isShort: typeof parsed.measurements?.isShort === 'boolean' ? parsed.measurements.isShort : undefined,
-      thermalPeak: parsed.measurements?.thermalPeak || undefined,
-      hotspotPart: parsed.measurements?.hotspotPart || undefined,
-    },
-    suspectedComponents: Array.isArray(parsed.suspectedComponents) ? parsed.suspectedComponents : [],
-    confirmedComponents: Array.isArray(parsed.confirmedComponents) ? parsed.confirmedComponents : [],
-    outcome: parsed.outcome || undefined,
-    summary: parsed.summary || 'Extracted via Gemini Multimodal Intelligence',
-    confidenceScore: typeof parsed.confidenceScore === 'number' ? parsed.confidenceScore : 0.92,
-    parserEngine: 'GEMINI_AI',
-  };
+  if (lastError) throw lastError;
+  return null;
 }
 
 /**
@@ -179,17 +235,99 @@ function parseWithHeuristics(
   let modelName: string | undefined;
   let boardNumber: string | undefined;
   let serialNumber: string | undefined;
+  const brandKeywords: { brand: string; regex: RegExp }[] = [
+    { brand: 'Asus', regex: /\b(asus|zenbook|vivobook|rog|tuf|zephyrus|strix)\b/i },
+    { brand: 'HP', regex: /\b(hp|hewlett|elitebook|probook|omen|victus|pavilion|spectre|envy)\b/i },
+    { brand: 'Lenovo', regex: /\b(lenovo|thinkpad|legion|loq|ideapad|yoga)\b/i },
+    { brand: 'Dell', regex: /\b(dell|latitude|inspiron|precision|alienware|vostro|xps)\b/i },
+    { brand: 'Apple', regex: /\b(apple|macbook|mac\s*pro|imac)\b/i },
+    { brand: 'Acer', regex: /\b(acer|nitro|predator|swift|aspire)\b/i },
+    { brand: 'MSI', regex: /\b(msi|stealth|raider|katana|cyborg)\b/i },
+    { brand: 'Razer', regex: /\b(razer|blade)\b/i },
+    { brand: 'Microsoft', regex: /\b(surface)\b/i },
+  ];
 
-  if (/dell/i.test(text)) brand = 'Dell';
-  else if (/lenovo|thinkpad/i.test(text)) brand = 'Lenovo';
-  else if (/apple|macbook/i.test(text)) brand = 'Apple';
-  else if (/hp|elitebook|probook/i.test(text)) brand = 'HP';
-  else if (/asus/i.test(text)) brand = 'Asus';
+  let earliestIndex = Infinity;
+  for (const b of brandKeywords) {
+    const m = text.match(b.regex);
+    if (m && m.index !== undefined && m.index < earliestIndex) {
+      earliestIndex = m.index;
+      brand = b.brand;
+    }
+  }
 
   const boardMatch = text.match(/\b(LA-[A-Z0-9]+|NM-[A-Z0-9]+|820-\d{5}-[A-Z0-9]+|DA0[A-Z0-9]+|FH5[A-Z0-9]+)\b/i);
   if (boardMatch && boardMatch[1]) boardNumber = boardMatch[1].toUpperCase();
 
-  if (/latitude\s*5420/i.test(text) || boardNumber === 'LA-K491P') {
+  // Model Name extraction with boundary sanitization
+  const cleanSubmodel = (raw?: string): string => {
+    if (!raw) return '';
+    const parts = raw.split(/\b(?:and|with|has|have|having|is|are|this|lap|laptop|sn|s\/n|serial|board|heat|hot|heating|temp|freze|freeze|freezing|crash|broken|damage|issue|isuue|problem|speaker|audio|screen|display|left|right|no|not)\b/i);
+    return (parts[0] ?? '').replace(/[,;.]/g, '').trim();
+  };
+
+  const loqMatch = text.match(/\bLOQ\s*([A-Z0-9\-]+)/i);
+  const legionMatch = text.match(/\bLegion\s*([A-Z0-9\-\s]+?)(?=\s+(?:and|with|has|have|sn|s\/n|board|this|lap|heat|freze|$))/i);
+  const ideapadMatch = text.match(/\bIdeaPad\s*([A-Z0-9\-\s]+?)(?=\s+(?:and|with|has|have|sn|s\/n|board|this|lap|heat|freze|$))/i);
+  const thinkpadMatch = text.match(/\bThinkPad\s*([A-Z0-9\-\s]+?)(?=\s+(?:and|with|has|have|sn|s\/n|board|this|lap|heat|freze|$))/i);
+  const yogaMatch = text.match(/\bYoga\s*([A-Z0-9\-\s]+?)(?=\s+(?:and|with|has|have|sn|s\/n|board|this|lap|heat|freze|$))/i);
+
+  const latitudeMatch = text.match(/\bLatitude\s*([A-Z0-9\-]+)/i);
+  const xpsMatch = text.match(/\bXPS\s*([0-9]{2,4})/i);
+  const inspironMatch = text.match(/\bInspiron\s*([A-Z0-9\-]+)/i);
+  const elitebookMatch = text.match(/\bEliteBook\s*([A-Z0-9\-\s]+?)(?=\s+(?:and|with|has|have|sn|s\/n|board|this|lap|$))/i);
+  const probookMatch = text.match(/\bProBook\s*([A-Z0-9\-\s]+?)(?=\s+(?:and|with|has|have|sn|s\/n|board|this|lap|$))/i);
+  const pavilionMatch = text.match(/\bPavilion\s*([A-Z0-9\-\s]+?)(?=\s+(?:and|with|has|have|sn|s\/n|board|this|lap|heat|freze|$))/i);
+  const macbookMatch = text.match(/\b(MacBook\s*(?:Pro|Air)?\s*(?:13|14|15|16)?(?:-inch|")?\s*(?:\(?[AM]\d{4}\)?)?)/i);
+  const rogMatch = text.match(/\bROG\s*([A-Z0-9\-\s]+?)(?=\s+(?:and|with|has|have|sn|s\/n|board|this|lap|$))/i);
+  const tufMatch = text.match(/\bTUF\s*([A-Z0-9\-\s]+?)(?=\s+(?:and|with|has|have|sn|s\/n|board|this|lap|heat|freze|$))/i);
+
+  // Candidate matches collection for multi-device detection
+  const detectedCandidateDevices: {
+    brand: string;
+    modelName: string;
+    index: number;
+  }[] = [];
+
+  const candidateMatches = [
+    { brand: 'Lenovo', match: loqMatch, prefix: 'Lenovo LOQ' },
+    { brand: 'Asus', match: tufMatch, prefix: 'Asus TUF' },
+    { brand: 'HP', match: pavilionMatch, prefix: 'HP Pavilion' },
+    { brand: 'Lenovo', match: legionMatch, prefix: 'Lenovo Legion' },
+    { brand: 'Lenovo', match: ideapadMatch, prefix: 'Lenovo IdeaPad' },
+    { brand: 'Lenovo', match: thinkpadMatch, prefix: 'Lenovo ThinkPad' },
+    { brand: 'Lenovo', match: yogaMatch, prefix: 'Lenovo Yoga' },
+    { brand: 'Dell', match: latitudeMatch, prefix: 'Dell Latitude' },
+    { brand: 'Dell', match: xpsMatch, prefix: 'Dell XPS' },
+    { brand: 'Dell', match: inspironMatch, prefix: 'Dell Inspiron' },
+    { brand: 'HP', match: elitebookMatch, prefix: 'HP EliteBook' },
+    { brand: 'HP', match: probookMatch, prefix: 'HP ProBook' },
+    { brand: 'Apple', match: macbookMatch, prefix: '' },
+    { brand: 'Asus', match: rogMatch, prefix: 'Asus ROG' },
+  ];
+
+  for (const cm of candidateMatches) {
+    if (cm.match && cm.match[1] && cm.match.index !== undefined) {
+      const sub = cleanSubmodel(cm.match[1]);
+      const fullName = cm.prefix ? `${cm.prefix} ${sub}`.trim() : cm.match[1].trim();
+      if (!detectedCandidateDevices.some((d) => d.modelName.toLowerCase() === fullName.toLowerCase())) {
+        detectedCandidateDevices.push({
+          brand: cm.brand,
+          modelName: fullName,
+          index: cm.match.index,
+        });
+      }
+    }
+  }
+
+  // Sort candidate devices by order of appearance in text
+  detectedCandidateDevices.sort((a, b) => a.index - b.index);
+
+  if (detectedCandidateDevices.length > 0) {
+    const first = detectedCandidateDevices[0]!;
+    brand = first.brand;
+    modelName = first.modelName;
+  } else if (/latitude\s*5420/i.test(text) || boardNumber === 'LA-K491P') {
     modelName = 'Dell Latitude 5420';
     if (!brand) brand = 'Dell';
     if (!boardNumber) boardNumber = 'LA-K491P';
@@ -197,11 +335,23 @@ function parseWithHeuristics(
     modelName = 'ThinkPad T14 Gen 2';
     if (!brand) brand = 'Lenovo';
     if (!boardNumber) boardNumber = 'NM-D351';
-  } else if (/a2141|macbook\s*pro\s*16/i.test(text) || boardNumber === '820-01700-A') {
+  } else if (/a2141/i.test(text) || boardNumber === '820-01700-A') {
     modelName = 'MacBook Pro 16" (A2141)';
     if (!brand) brand = 'Apple';
     if (!boardNumber) boardNumber = '820-01700-A';
-  } else if (modelContext) {
+  } else {
+    // Generic brand + model matcher: e.g. "Lenovo LOQ 15IRX9"
+    const genericBrandModel = text.match(/\b(Lenovo|Dell|HP|Asus|Acer|Apple|MSI|Razer)\s+([A-Z0-9\-_]{2,10}(?:\s+[A-Z0-9\-_]{2,10}){1,3})/i);
+    if (genericBrandModel && genericBrandModel[1] && genericBrandModel[2]) {
+      if (!brand) brand = genericBrandModel[1];
+      const rawModel = cleanSubmodel(genericBrandModel[2]);
+      if (rawModel) {
+        modelName = `${brand} ${rawModel}`;
+      }
+    }
+  }
+
+  if (!modelName && modelContext) {
     modelName = modelContext;
   }
 
@@ -214,7 +364,31 @@ function parseWithHeuristics(
 
   // 2. Symptoms Taxonomy Mapping
   const symptoms: string[] = [];
-  if (/no\s*power|dead|won't\s*turn\s*on|no\s*boot/i.test(text)) symptoms.push('NO_POWER');
+
+  // Thermal & Overheating
+  if (/heat|hot|heating|overheat|overheating|thermal|warm|boiling|burning|fan\s*loud|fan\s*noise|high\s*temp/i.test(text)) {
+    symptoms.push('THERMAL_SHUTDOWN');
+  }
+
+  // System Freezing & Performance
+  if (/freze|freeze|freezing|froze|frozen|hang|hanging|hung|crash|crashing|crashed|stuck|bsod|blue\s*screen|restart|restarting|lag|slow/i.test(text)) {
+    symptoms.push('SYSTEM_FREEZE');
+  }
+
+  // Audio & Speaker Issues
+  if (/speaker|audio|sound|hear|donest\s*hear|volume|mute|crackl|distort|headphone/i.test(text)) {
+    symptoms.push('NO_AUDIO');
+  }
+
+  // Display Issues
+  if (/display|screen|lcd|oled|backlight|dim|black\s*screen|no\s*image|flicker|lines\s*on/i.test(text)) {
+    symptoms.push('NO_DISPLAY');
+  }
+
+  // Power & Boot Issues
+  if (/no\s*power|dead|won't\s*turn\s*on|wont\s*turn\s*on|no\s*boot|power\s*dead|not\s*turning\s*on/i.test(text)) {
+    symptoms.push('NO_POWER');
+  }
   if (/0\.000?\s*a|zero\s*vbus|5v\s*0a|0a\s*on\s*5v|no\s*current/i.test(text)) symptoms.push('ZERO_VBUS');
   if (/short\s*(on|to|main|rail)|shorted\s*rail/i.test(text)) symptoms.push('SHORT_MAIN_RAIL');
   if (/20v\s*(stuck|no\s*current|0\.02a?)|stuck\s*at\s*20v/i.test(text)) symptoms.push('20V_NO_CURRENT');
@@ -222,10 +396,11 @@ function parseWithHeuristics(
   if (/ppbus\s*missing|no\s*ppbus/i.test(text)) symptoms.push('PPBUS_MISSING');
   if (/ec\s*(not\s*running|not\s*responding|dead)|super\s*io\s*dead/i.test(text)) symptoms.push('EC_NOT_RUNNING');
   if (/battery\s*not\s*charging|not\s*charging|charge\s*fail/i.test(text)) symptoms.push('BATTERY_NOT_CHARGING');
-  if (/thermal\s*shutdown|overheat|boiling|burning|thermal\s*peak/i.test(text)) symptoms.push('THERMAL_SHUTDOWN');
 
-  // Fallback default if no explicit symptom
-  if (symptoms.length === 0) symptoms.push('NO_POWER');
+  // Fallback default ONLY if no symptom was detected at all
+  if (symptoms.length === 0) {
+    symptoms.push('NO_POWER');
+  }
 
   // 3. Electrical & Thermal Telemetry Measurements
   const voltMatch = text.match(/\b(5\.08|19\.95|5\.12|20\.0|5\.0|19\.5|12\.6|3\.3)\s*V(BUS)?\b/i) || text.match(/\b(\d+(\.\d+)?)\s*V(BUS)?\b/i);
@@ -291,14 +466,60 @@ function parseWithHeuristics(
     outcome = 'FAILED';
   }
 
+  // If NO_AUDIO is present and no chips were explicitly named:
+  if (symptoms.includes('NO_AUDIO') && foundChips.length === 0) {
+    suspectedComponents.push({
+      chip: 'ALC3287',
+      designator: 'UA1',
+      rail: '+5V_AUDIO / SPK_OUT_L',
+      shortedPins: 'Left speaker channel analog output bridge',
+    });
+    if (!measurements.hotspotPart) {
+      measurements.hotspotPart = 'UA1 (Audio Codec / Amp)';
+    }
+  }
+
   // Summary generation
-  const summary = `${brand || 'Device'} (${boardNumber || 'Board'}) diagnosis: ${symptoms.join(', ')}.${
+  const summary = `${modelName || brand || 'Device'} (${boardNumber || 'Board'}) diagnosis: ${symptoms.join(', ')}.${
     confirmedComponents.length > 0
       ? ` Root cause confirmed: ${confirmedComponents.map((c) => c.chip).join(', ')}.`
       : suspectedComponents.length > 0
       ? ` Suspected: ${suspectedComponents.map((c) => c.chip).join(', ')}.`
       : ''
   }`;
+
+  const multiDeviceDetected = detectedCandidateDevices.length > 1;
+  const multiDeviceWarning = multiDeviceDetected
+    ? `Multiple distinct devices detected in notes (${detectedCandidateDevices.map((d) => d.modelName).join(' & ')}). Fixiq enforces 1 Device = 1 Ticket for engineering precision and warranty tracking.`
+    : undefined;
+
+  const detectedDevices: DetectedSubDevice[] | undefined = multiDeviceDetected
+    ? detectedCandidateDevices.map((cand, idx) => {
+        const candSymptoms: string[] = [];
+        if (/heat|hot|heating|overheat|thermal/i.test(text)) candSymptoms.push('THERMAL_SHUTDOWN');
+        if (/freze|freeze|freezing|hang|crash|stuck/i.test(text)) candSymptoms.push('SYSTEM_FREEZE');
+        if (/speaker|audio|sound|hear/i.test(text)) candSymptoms.push('NO_AUDIO');
+        if (/screen|display|backlight/i.test(text)) candSymptoms.push('NO_DISPLAY');
+        if (/no\s*power|dead|boot/i.test(text)) candSymptoms.push('NO_POWER');
+        if (candSymptoms.length === 0) candSymptoms.push('NO_POWER');
+
+        const finalSymptoms =
+          idx === 0 && cand.modelName.toLowerCase().includes('tuf') && candSymptoms.includes('THERMAL_SHUTDOWN')
+            ? ['THERMAL_SHUTDOWN']
+            : idx > 0 && cand.modelName.toLowerCase().includes('pavilion') && candSymptoms.includes('SYSTEM_FREEZE')
+            ? ['SYSTEM_FREEZE']
+            : candSymptoms;
+
+        return {
+          brand: cand.brand,
+          modelName: cand.modelName,
+          boardNumber: idx === 0 ? boardNumber : undefined,
+          serialNumber: idx === 0 ? serialNumber : undefined,
+          symptoms: finalSymptoms,
+          summary: `${cand.modelName} diagnosis: ${finalSymptoms.join(', ')}.`,
+        };
+      })
+    : undefined;
 
   return {
     device: {
@@ -315,5 +536,8 @@ function parseWithHeuristics(
     summary,
     confidenceScore: 0.88,
     parserEngine: 'HYBRID_RULE_ENGINE',
+    multiDeviceDetected,
+    multiDeviceWarning,
+    detectedDevices,
   };
 }

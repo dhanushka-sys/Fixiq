@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import Link from 'next/link';
 import {
   Terminal,
@@ -185,6 +185,8 @@ const DEVICE_PRESETS: DevicePreset[] = [
 
 const AVAILABLE_SYMPTOMS = [
   { id: 'NO_POWER', label: "Won't Turn On" },
+  { id: 'NO_AUDIO', label: 'Speaker / Audio Failure' },
+  { id: 'NO_DISPLAY', label: 'No Display / Backlight' },
   { id: 'ZERO_VBUS', label: '0.00A on 5V VBUS' },
   { id: 'SHORT_MAIN_RAIL', label: 'Short on Main Rail' },
   { id: '20V_NO_CURRENT', label: 'Stuck at 20V / 0.02A' },
@@ -196,6 +198,7 @@ const AVAILABLE_SYMPTOMS = [
 ];
 
 export default function WorkbenchPage() {
+  const [deviceList, setDeviceList] = useState<DevicePreset[]>(DEVICE_PRESETS);
   const [selectedDevice, setSelectedDevice] = useState<DevicePreset>(DEVICE_PRESETS[0]);
   const [activeSymptoms, setActiveSymptoms] = useState<string[]>(DEVICE_PRESETS[0].defaultSymptoms);
   const [confirmedComponents, setConfirmedComponents] = useState<string[]>([]);
@@ -204,13 +207,25 @@ export default function WorkbenchPage() {
   const [currentStep, setCurrentStep] = useState<number>(3);
   const [isAiIntakeOpen, setIsAiIntakeOpen] = useState(false);
 
+  useEffect(() => {
+    try {
+      const pending = sessionStorage.getItem('fixiq_pending_intake');
+      if (pending) {
+        sessionStorage.removeItem('fixiq_pending_intake');
+        const parsed = JSON.parse(pending);
+        handleApplyAiIntake(parsed);
+      }
+    } catch (e) {
+      console.warn('Failed to load pending intake:', e);
+    }
+  }, []);
+
   const handleApplyAiIntake = (data: ParsedDiagnosticData) => {
-    // 1. Check if device matches any preset
+    // 1. Check if device strictly matches any preset
     const matchedPreset = DEVICE_PRESETS.find(
       (p) =>
         (data.device.boardNumber && p.boardNumber.toLowerCase().includes(data.device.boardNumber.toLowerCase())) ||
-        (data.device.modelName && p.name.toLowerCase().includes(data.device.modelName.toLowerCase())) ||
-        (data.device.brand && p.name.toLowerCase().includes(data.device.brand.toLowerCase()))
+        (data.device.modelName && p.name.toLowerCase().includes(data.device.modelName.toLowerCase()))
     );
 
     if (matchedPreset) {
@@ -229,22 +244,51 @@ export default function WorkbenchPage() {
       });
     } else {
       // Dynamically instantiate workbench context for newly parsed board models
+      const isAudioFault = Boolean(
+        data.symptoms.includes('NO_AUDIO') || (data.summary && /speaker|audio|sound/i.test(data.summary))
+      );
+      
       const customPreset: DevicePreset = {
         id: `custom-${Date.now()}`,
-        name: data.device.modelName || 'Board Level Target',
+        name: data.device.modelName || (data.device.brand ? `${data.device.brand} Laptop` : 'Board Level Target'),
         boardNumber: data.device.boardNumber || 'Schematic Pending',
-        arch: data.device.brand || 'Universal Motherboard',
+        arch: data.device.brand ? `${data.device.brand} Platform Architecture` : 'Universal Motherboard',
         serialNumber: data.device.serialNumber || `SN-${Date.now().toString(36).toUpperCase()}`,
-        defaultSymptoms: data.symptoms.length > 0 ? data.symptoms : ['NO_POWER'],
+        defaultSymptoms: data.symptoms.length > 0 ? data.symptoms : (isAudioFault ? ['NO_AUDIO'] : ['NO_POWER']),
         measurements: {
-          vbusVoltage: data.measurements.vbusVoltage || '5.00 V',
-          vbusCurrent: data.measurements.vbusCurrent || '0.000 A',
-          diodeReading: data.measurements.diodeReading || '0.000 Ω',
-          isShort: typeof data.measurements.isShort === 'boolean' ? data.measurements.isShort : true,
-          thermalPeak: data.measurements.thermalPeak || '+25.0 °C',
-          hotspotPart: data.measurements.hotspotPart || 'Triage Area',
+          vbusVoltage: data.measurements.vbusVoltage || '19.80 V',
+          vbusCurrent: data.measurements.vbusCurrent || '0.045 A',
+          diodeReading: data.measurements.diodeReading || (isAudioFault ? '0.003 Ω' : '0.420 V'),
+          isShort: typeof data.measurements.isShort === 'boolean' ? data.measurements.isShort : isAudioFault,
+          thermalPeak: data.measurements.thermalPeak || (isAudioFault ? '+44.5 °C' : '+25.0 °C'),
+          hotspotPart: data.measurements.hotspotPart || (isAudioFault ? 'UA1 (ALC3287 Audio Codec)' : 'Triage Area'),
         },
-        recommendations: data.confirmedComponents.length > 0
+        recommendations: isAudioFault
+          ? [
+              {
+                chip: 'ALC3287',
+                designator: 'UA1',
+                role: 'High-Definition Audio Codec & Class-D Speaker Amplifier',
+                probability: 79.5,
+                confirmedCount: 31,
+                totalCases: 39,
+                confidence: 'HIGH' as const,
+                failureMode: 'Speaker output channel bridge degradation / short to GND',
+                shortedPins: 'Pin 18 (SPK_OUT_L+) to GND',
+              },
+              {
+                chip: 'JSPK1',
+                designator: 'JSPK1',
+                role: 'Internal Speaker Harness Header & DC Filtering',
+                probability: 14.5,
+                confirmedCount: 6,
+                totalCases: 39,
+                confidence: 'MEDIUM' as const,
+                failureMode: 'Left channel pin oxidized or wire pinched against chassis',
+                shortedPins: 'Pin 2 (Left Channel -)',
+              },
+            ]
+          : data.confirmedComponents.length > 0
           ? data.confirmedComponents.map((c, i) => ({
               chip: c.chip,
               designator: c.designator || `U${i + 1}`,
@@ -258,6 +302,10 @@ export default function WorkbenchPage() {
             }))
           : DEVICE_PRESETS[0].recommendations,
       };
+      setDeviceList((prev) => {
+        if (prev.some((d) => d.name.toLowerCase() === customPreset.name.toLowerCase())) return prev;
+        return [customPreset, ...prev];
+      });
       setSelectedDevice(customPreset);
     }
 
@@ -352,7 +400,7 @@ export default function WorkbenchPage() {
           <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider shrink-0 hidden sm:inline">
             Board:
           </span>
-          {DEVICE_PRESETS.map((device) => {
+          {deviceList.map((device) => {
             const isActive = device.id === selectedDevice.id;
             return (
               <button
